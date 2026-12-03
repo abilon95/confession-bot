@@ -512,7 +512,7 @@ async def refresh_channel_count(conf_id: int) -> None:
 
 
 # ---- link blocking (comments and replies) ----
-BLOCK_MENTIONS = False  # set True to also block @usernames (stops channel promotion)
+BLOCK_MENTIONS = TRUE  # set True to also block @usernames (stops channel promotion)
 LINK_RE = re.compile(
     r"(https?://|www\.|t\.me/|telegram\.me/|telegram\.dog/"
     r"|\b[a-z0-9-]+\.(com|net|org|io|me|link|xyz|app|co|info|site|ly|et|click|shop|online)\b)",
