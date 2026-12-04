@@ -21,10 +21,12 @@ import os
 import re
 import traceback
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.dispatcher.event.bases import UNHANDLED
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     BotCommand,
@@ -175,6 +177,16 @@ def pagination_kb(conf_id: int, page: int, total_pages: int) -> InlineKeyboardMa
     )
 
 
+def review_keyboard(conf_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Approve", callback_data=f"admin_approve_{conf_id}"),
+            InlineKeyboardButton(text="❌ Reject", callback_data=f"admin_reject_{conf_id}"),
+            InlineKeyboardButton(text="✏️ Edit", callback_data=f"admin_edit_{conf_id}"),
+        ]]
+    )
+
+
 def menu_reply_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="Menu")]], resize_keyboard=True)
 
@@ -268,6 +280,12 @@ def db_add_confession(user_id: str, text: str) -> int:
 def db_get_confession(conf_id: int) -> Optional[dict]:
     r = supabase.table("confessions").select("*").eq("id", conf_id).execute()
     return r.data[0] if r.data else None
+
+
+def db_update_confession_text(conf_id: int, new_text: str) -> None:
+    res = supabase.table("confessions").update({"text": new_text}).eq("id", conf_id).execute()
+    if not res.data:
+        raise RuntimeError("Update changed no rows (check RLS policies on confessions)")
 
 
 def db_set_confession_published(conf_id: int, channel_msg_id: int) -> None:
@@ -445,6 +463,56 @@ def db_set_profile_gender(user_id: int, gender: Optional[str]) -> bool:
     return _update_profile(user_id, "gender", gender)
 
 
+# ---- strikes & bans ----
+STRIKE_LIMIT = 3
+BAN_DAYS = 30
+
+
+def _parse_ts(value: str) -> datetime:
+    dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def db_get_active_ban(user_id: int) -> Optional[dict]:
+    """Returns the ban row if the user is currently banned, else None. Fails open on DB errors."""
+    try:
+        rows = supabase.table("bans").select("*").eq("user_id", str(user_id)).limit(1).execute().data
+        if not rows:
+            return None
+        until = _parse_ts(rows[0]["ban_until"])
+        if until <= datetime.now(timezone.utc):
+            supabase.table("bans").delete().eq("user_id", str(user_id)).execute()
+            return None
+        return {**rows[0], "until": until}
+    except Exception as e:
+        print("Ban lookup failed:", e)
+        return None
+
+
+def db_add_strike(user_id: int, text: str) -> List[dict]:
+    """Records a strike and returns all ACTIVE strikes for the user (oldest first)."""
+    supabase.table("strikes").insert({"user_id": str(user_id), "text": (text or "")[:500], "active": True}).execute()
+    rows = supabase.table("strikes").select("*").eq("user_id", str(user_id)).eq("active", True).order("id").execute().data
+    return rows or []
+
+
+def db_apply_ban(user_id: int, days: int, reason: str, strike_ids: List[int]) -> datetime:
+    until = datetime.now(timezone.utc) + timedelta(days=days)
+    supabase.table("bans").delete().eq("user_id", str(user_id)).execute()
+    supabase.table("bans").insert(
+        {"user_id": str(user_id), "ban_until": until.isoformat(), "reason": reason}
+    ).execute()
+    if strike_ids:
+        supabase.table("strikes").update({"active": False}).in_("id", strike_ids).execute()
+    return until
+
+
+def db_restore_user(user_id: int) -> None:
+    """Admin restore: remove the ban and wipe any remaining active strikes (clean slate)."""
+    supabase.table("bans").delete().eq("user_id", str(user_id)).execute()
+    supabase.table("strikes").update({"active": False}).eq("user_id", str(user_id)).eq("active", True).execute()
+
+
 # ---- profile text builders ----
 def render_profile_text(user_id: int) -> str:
     p = db_get_user_profile(user_id)
@@ -512,23 +580,148 @@ async def refresh_channel_count(conf_id: int) -> None:
 
 
 # ---- link blocking (comments and replies) ----
-BLOCK_MENTIONS = TRUE  # set True to also block @usernames (stops channel promotion)
+# How to treat @usernames in comments/replies:
+#   "allow" - never check them
+#   "smart" - allow personal usernames, block bots, channels and groups (default)
+#   "block" - block every @username
+MENTION_MODE = "smart"
 LINK_RE = re.compile(
     r"(https?://|www\.|t\.me/|telegram\.me/|telegram\.dog/"
     r"|\b[a-z0-9-]+\.(com|net|org|io|me|link|xyz|app|co|info|site|ly|et|click|shop|online)\b)",
     re.IGNORECASE,
 )
-LINK_BLOCKED_MSG = "🚫 Links aren't allowed in comments. Please remove the link and send your comment again."
+LINK_BLOCKED_MSG = (
+    "🚫 Links and bot/channel/group usernames aren't allowed in comments. "
+    "Please remove it and send again. (Sharing your own personal username is fine.)"
+)
 
 
 def contains_link(message: types.Message) -> bool:
     kinds = {"url", "text_link", "email"}
-    if BLOCK_MENTIONS:
+    if MENTION_MODE == "block":
         kinds.add("mention")
     for e in (message.entities or []):
         if e.type in kinds:
             return True
     return bool(LINK_RE.search(message.text or ""))
+
+
+MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_]{4,31})")
+_handle_cache: Dict[str, bool] = {}  # lowercase handle -> True if it is a bot/channel/group
+
+
+async def is_promo_handle(handle: str) -> bool:
+    """
+    True for bots, channels and groups; False for personal accounts.
+    - Bot usernames must end in "bot".
+    - Bots can only resolve @usernames of channels/supergroups with getChat; a personal
+      account (or a non-existent name) answers "chat not found".
+    - On any other error (network, rate limit) we allow the comment rather than punish a user.
+    """
+    h = handle.lower()
+    if h.endswith("bot"):
+        return True
+    if h in _handle_cache:
+        return _handle_cache[h]
+    result = False
+    cacheable = True
+    try:
+        await bot.get_chat(f"@{handle}")
+        result = True  # resolved => channel or group
+    except TelegramBadRequest as e:
+        if "chat not found" not in str(e).lower():
+            cacheable = False
+            print("getChat unexpected bad request:", e)
+    except Exception as e:
+        cacheable = False
+        print("getChat failed:", e)
+    if cacheable:
+        if len(_handle_cache) > 2000:
+            _handle_cache.clear()
+        _handle_cache[h] = result
+    return result
+
+
+async def violates_link_rules(message: types.Message) -> bool:
+    if contains_link(message):
+        return True
+    if MENTION_MODE == "smart":
+        seen = []
+        for h in MENTION_RE.findall(message.text or ""):
+            if h.lower() not in seen:
+                seen.append(h.lower())
+        for h in seen[:5]:
+            if await is_promo_handle(h):
+                return True
+    return False
+
+
+def ban_notice(user_id: int) -> Optional[str]:
+    ban = db_get_active_ban(user_id)
+    if not ban:
+        return None
+    return f"🚫 You're blocked from commenting and replying until {ban['until'].strftime('%Y-%m-%d')}."
+
+
+def _defang(text: str) -> str:
+    """Make spam links unclickable in the admin chat."""
+    return (text or "").replace("http", "hxxp").replace(".", "[.]")
+
+
+async def notify_admins_ban(user: types.User, strikes: List[dict], until: datetime) -> None:
+    username = f"@{user.username}" if user.username else "(no username)"
+    lines = []
+    for i, s in enumerate(strikes[:STRIKE_LIMIT], start=1):
+        when = str(s.get("created_at", ""))[:16].replace("T", " ")
+        lines.append(f"{i}. {when} UTC\n   {_defang(s.get('text', ''))[:150]}")
+    text = (
+        f"🔨 User blocked from commenting/replying ({STRIKE_LIMIT} strikes: links in comments)\n\n"
+        f"User ID: {user.id}\n"
+        f"Username: {username}\n"
+        f"Name: {user.full_name}\n"
+        f"Blocked until: {until.strftime('%Y-%m-%d')} ({BAN_DAYS} days)\n\n"
+        "Strikes:\n" + "\n".join(lines)
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="✅ Restore permission", callback_data=f"admin_unban_{user.id}")]]
+    )
+    try:
+        await bot.send_message(ADMIN_GROUP_ID, text, reply_markup=kb)
+    except Exception as e:
+        print("Failed to report ban to admins:", e)
+
+
+async def handle_link_violation(message: types.Message) -> None:
+    """Called when a comment/reply contains a link: strike, warn, and ban at the limit."""
+    uid = message.from_user.id
+    try:
+        strikes = db_add_strike(uid, message.text or "")
+    except Exception as e:
+        print("Strike recording failed:", e)
+        await message.answer(LINK_BLOCKED_MSG)
+        return
+
+    n = len(strikes)
+    if n >= STRIKE_LIMIT:
+        try:
+            until = db_apply_ban(uid, BAN_DAYS, f"{STRIKE_LIMIT} strikes: links in comments", [int(s["id"]) for s in strikes])
+        except Exception as e:
+            print("Applying ban failed:", e)
+            await message.answer(LINK_BLOCKED_MSG)
+            return
+        user_state.pop(uid, None)
+        user_reply_state.pop(uid, None)
+        await message.answer(
+            f"🚫 That was strike {STRIKE_LIMIT}/{STRIKE_LIMIT}. You're blocked from commenting and replying "
+            f"until {until.strftime('%Y-%m-%d')}. You can still read confessions. "
+            "If you think this is a mistake, an admin can review it."
+        )
+        await notify_admins_ban(message.from_user, strikes, until)
+    else:
+        await message.answer(
+            f"{LINK_BLOCKED_MSG}\n\n⚠️ Warning: strike {n}/{STRIKE_LIMIT}. "
+            f"At {STRIKE_LIMIT} strikes you'll be blocked from commenting and replying for {BAN_DAYS} days."
+        )
 
 
 RULES_TEXT = (
@@ -846,8 +1039,13 @@ async def handle_reply(message: types.Message):
     if not message.text:
         await message.answer("Please send text only.")
         return
-    if contains_link(message):
-        await message.answer(LINK_BLOCKED_MSG)  # keep reply state so they can retry
+    notice = ban_notice(uid)
+    if notice:
+        user_reply_state.pop(uid, None)
+        await message.answer(notice)
+        return
+    if await violates_link_rules(message):
+        await handle_link_violation(message)  # reply state kept so they can retry
         return
     state = user_reply_state.pop(uid, None)
     if not state:
@@ -891,8 +1089,13 @@ async def handle_message(message: types.Message):
         if not text:
             await message.answer("Please send text only.")
             return
-        if contains_link(message):
-            await message.answer(LINK_BLOCKED_MSG)  # keep comment state so they can retry
+        notice = ban_notice(uid)
+        if notice:
+            user_state.pop(uid, None)
+            await message.answer(notice)
+            return
+        if await violates_link_rules(message):
+            await handle_link_violation(message)  # comment state kept so they can retry
             return
         conf_id = state["active_conf_id"]
         try:
@@ -927,12 +1130,7 @@ async def handle_message(message: types.Message):
             f"Confession ID: {conf_id}\n\n"
             f"📝 Content:\n{text}"
         )
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[[
-                InlineKeyboardButton(text="✅ Approve", callback_data=f"admin_approve_{conf_id}"),
-                InlineKeyboardButton(text="❌ Reject", callback_data=f"admin_reject_{conf_id}"),
-            ]]
-        )
+        kb = review_keyboard(conf_id)
         try:
             await bot.send_message(ADMIN_GROUP_ID, review_text, reply_markup=kb)
         except Exception as e:
@@ -959,6 +1157,10 @@ async def add_comment_cb(call: types.CallbackQuery):
     except Exception:
         await call.answer("Invalid data")
         return
+    notice = ban_notice(call.from_user.id)
+    if notice:
+        await call.answer(notice, show_alert=True)
+        return
     user_reply_state.pop(call.from_user.id, None)
     profile_flow_state.pop(call.from_user.id, None)
     user_state[call.from_user.id] = {"active_conf_id": conf_id}
@@ -973,6 +1175,10 @@ async def reply_cb(call: types.CallbackQuery):
         c_id, conf_id, page = int(c_id_s), int(conf_id_s), int(page_s)
     except Exception:
         await call.answer("Invalid reply data")
+        return
+    notice = ban_notice(call.from_user.id)
+    if notice:
+        await call.answer(notice, show_alert=True)
         return
     user_state.pop(call.from_user.id, None)
     profile_flow_state.pop(call.from_user.id, None)
@@ -1242,6 +1448,131 @@ async def admin_review_cb(call: types.CallbackQuery):
     except Exception:
         pass
     await call.answer("Published")
+
+
+# ---- admin: edit a confession before it is published ----
+EDIT_MAX_LEN = 3500
+BOT_ID = int(BOT_TOKEN.split(":")[0])
+EDIT_PROMPT_PREFIX = "✏️ Editing Confession #"
+_review_headers: Dict[int, str] = {}  # confession id -> review message header (cache, optional)
+
+
+@dp.callback_query(F.data.startswith("admin_edit_"))
+async def admin_edit_cb(call: types.CallbackQuery):
+    if not from_admin_chat(call):
+        await call.answer("Not allowed", show_alert=True)
+        return
+    try:
+        conf_id = int(call.data.split("_")[2])
+    except Exception:
+        await call.answer("Invalid data")
+        return
+    conf = db_get_confession(conf_id)
+    if not conf:
+        await call.answer("Confession not found", show_alert=True)
+        return
+    if conf.get("is_approved") and conf.get("channel_msg_id"):
+        await call.answer("Already published - editing after publishing isn't supported.", show_alert=True)
+        return
+
+    text = call.message.text or ""
+    if "📝 Content:" in text:
+        _review_headers[conf_id] = text.split("📝 Content:")[0].rstrip()
+
+    prompt = (
+        f"{EDIT_PROMPT_PREFIX}{conf_id}\n\n"
+        f"Reply to THIS message with the corrected text (max {EDIT_MAX_LEN} characters).\n\n"
+        f"ref:{call.message.message_id}"
+    )
+    await bot.send_message(call.message.chat.id, prompt)
+    await call.answer("Reply to the new message with the corrected text.")
+
+
+def _is_edit_reply(m: types.Message) -> bool:
+    r = m.reply_to_message
+    return bool(
+        m.text and r and r.from_user and r.from_user.id == BOT_ID
+        and (r.text or "").startswith(EDIT_PROMPT_PREFIX)
+    )
+
+
+@dp.message(F.chat.id == ADMIN_GROUP_ID, _is_edit_reply)
+async def admin_edit_reply(message: types.Message):
+    prompt = message.reply_to_message.text or ""
+    m_id = re.search(r"Confession #(\d+)", prompt)
+    if not m_id:
+        return
+    conf_id = int(m_id.group(1))
+    m_ref = re.search(r"ref:(\d+)", prompt)
+    new_text = (message.text or "").strip()
+
+    conf = db_get_confession(conf_id)
+    if not conf:
+        await message.answer(f"❌ Confession #{conf_id} not found.")
+        return
+    if conf.get("is_approved") and conf.get("channel_msg_id"):
+        await message.answer(f"❌ Confession #{conf_id} is already published; it can't be edited.")
+        return
+    if not new_text:
+        await message.answer("❌ The new text is empty. Reply to the editing message again.")
+        return
+    if len(new_text) > EDIT_MAX_LEN:
+        await message.answer(f"❌ Too long ({len(new_text)} characters, max {EDIT_MAX_LEN}). Shorten it and reply again.")
+        return
+
+    try:
+        db_update_confession_text(conf_id, new_text)
+    except Exception as e:
+        print("Confession edit failed:", e, traceback.format_exc())
+        await message.answer(f"❌ Could not save the edit: {str(e)[:150]}")
+        return
+
+    # refresh the review message so it shows the new text (keeps Approve/Reject/Edit)
+    if m_ref:
+        header = _review_headers.get(conf_id) or (
+            f"🛂 Review Confession\n👤 Author ID: {conf.get('user_id')}\nConfession ID: {conf_id}"
+        )
+        try:
+            await bot.edit_message_text(
+                f"{header}\n\n📝 Content:\n{new_text}",
+                chat_id=message.chat.id,
+                message_id=int(m_ref.group(1)),
+                reply_markup=review_keyboard(conf_id),
+            )
+        except Exception as e:
+            print("Could not refresh review message:", e)
+
+    await message.answer(f"✅ Confession #{conf_id} updated. Press Approve on the review message when it's ready.")
+
+
+@dp.callback_query(F.data.startswith("admin_unban_"))
+async def admin_unban_cb(call: types.CallbackQuery):
+    if not from_admin_chat(call):
+        await call.answer("Not allowed", show_alert=True)
+        return
+    try:
+        target = int(call.data.split("_")[2])
+    except Exception:
+        await call.answer("Invalid data")
+        return
+    try:
+        db_restore_user(target)
+    except Exception as e:
+        print("Restore failed:", e, traceback.format_exc())
+        await call.answer(f"Restore failed: {str(e)[:150]}", show_alert=True)
+        return
+    try:
+        await bot.edit_message_text(
+            (call.message.text or "") + f"\n\n✅ Permission restored by {call.from_user.full_name}.",
+            chat_id=call.message.chat.id, message_id=call.message.message_id,
+        )
+    except Exception:
+        pass
+    try:
+        await bot.send_message(target, "✅ An admin has restored your permission to comment and reply.")
+    except Exception:
+        pass  # user may have blocked the bot
+    await call.answer("Restored")
 
 
 @dp.callback_query(F.data == "noop")
